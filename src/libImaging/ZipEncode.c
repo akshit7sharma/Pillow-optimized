@@ -181,37 +181,68 @@ ImagingZipEncode(Imaging im, ImagingCodecState state, UINT8 *buf, int bytes) {
 
                         bpp = (state->bits + 7) / 8;
 
-                        /* 0. No filter */
-                        for (i = 1, sum = 0; i <= state->bytes; i++) {
-                            UINT8 v = state->buffer[i];
-                            sum += (v < 128) ? v : 256 - v;
-                        }
+                        /* The filters are computed in two passes over the
+                           line instead of four (None with Up, then Sub with
+                           Paeth), without branches in the loops. The sums
+                           are exactly the ones the separate passes computed,
+                           the same comparison chain picks the filter, and
+                           Sub and Paeth are still skipped when None or Up
+                           already gives a sum of 0, so the chosen filter
+                           and the output are unchanged. */
+                        const UINT8 *cur = state->buffer;
+                        const UINT8 *prev = context->previous;
 
-                        /* 2. Up.  We'll test this first to save time when
-                           an image line is identical to the one above. */
-                        if (sum > 0) {
-                            for (i = 1, s = 0; i <= state->bytes; i++) {
-                                UINT8 v = state->buffer[i] - context->previous[i];
-                                context->up[i] = v;
-                                s += (v < 128) ? v : 256 - v;
+                        /* 0. No filter, and 2. Up. Up is tested first to
+                           save time when a line is identical to the one
+                           above. */
+                        {
+                            UINT8 *up = context->up;
+                            uint64_t s_up = 0;
+                            for (i = 1, sum = 0; i <= state->bytes; i++) {
+                                UINT8 v = cur[i];
+                                UINT8 vu = v - prev[i];
+                                up[i] = vu;
+                                sum += (v < 128) ? v : 256 - v;
+                                s_up += (vu < 128) ? vu : 256 - vu;
                             }
-                            if (s < sum) {
+                            if (sum > 0 && s_up < sum) {
                                 context->output = context->up;
-                                sum = s; /* 0 if line was duplicated */
+                                sum = s_up; /* 0 if line was duplicated */
                             }
                         }
 
-                        /* 1. Prior */
+                        /* 1. Prior (Sub), and 4. Paeth, computed together */
+                        uint64_t s_paeth = 0;
                         if (sum > 0) {
+                            UINT8 *sub = context->prior;
+                            UINT8 *paeth = context->paeth;
                             for (i = 1, s = 0; i <= bpp; i++) {
-                                UINT8 v = state->buffer[i];
-                                context->prior[i] = v;
+                                UINT8 v = cur[i];
+                                UINT8 vp = v - prev[i];
+                                sub[i] = v;
+                                paeth[i] = vp;
                                 s += (v < 128) ? v : 256 - v;
+                                s_paeth += (vp < 128) ? vp : 256 - vp;
                             }
                             for (; i <= state->bytes; i++) {
-                                UINT8 v = state->buffer[i] - state->buffer[i - bpp];
-                                context->prior[i] = v;
-                                s += (v < 128) ? v : 256 - v;
+                                int x = cur[i];
+                                int a = cur[i - bpp];
+                                int b = prev[i];
+                                int c = prev[i - bpp];
+                                /* distances to surrounding pixels */
+                                int pa = abs(b - c);
+                                int pb = abs(a - c);
+                                int pc = abs(a + b - 2 * c);
+                                /* pick predictor with the shortest distance */
+                                int pred = (pb <= pc) ? b : c;
+                                UINT8 vs, vp;
+                                pred = (pa <= pb && pa <= pc) ? a : pred;
+                                vs = (UINT8)(x - a);
+                                vp = (UINT8)(x - pred);
+                                sub[i] = vs;
+                                paeth[i] = vp;
+                                s += (vs < 128) ? vs : 256 - vs;
+                                s_paeth += (vp < 128) ? vp : 256 - vp;
                             }
                             if (s < sum) {
                                 context->output = context->prior;
@@ -240,39 +271,10 @@ ImagingZipEncode(Imaging im, ImagingCodecState state, UINT8 *buf, int bytes) {
                             }
                         }
 
-                        /* 4. Paeth */
-                        if (sum > 0) {
-                            for (i = 1, s = 0; i <= bpp; i++) {
-                                UINT8 v = state->buffer[i] - context->previous[i];
-                                context->paeth[i] = v;
-                                s += (v < 128) ? v : 256 - v;
-                            }
-                            for (; i <= state->bytes; i++) {
-                                UINT8 v;
-                                int a, b, c;
-                                int pa, pb, pc;
-
-                                /* fetch pixels */
-                                a = state->buffer[i - bpp];
-                                b = context->previous[i];
-                                c = context->previous[i - bpp];
-
-                                /* distances to surrounding pixels */
-                                pa = abs(b - c);
-                                pb = abs(a - c);
-                                pc = abs(a + b - 2 * c);
-
-                                /* pick predictor with the shortest distance */
-                                v = state->buffer[i] - ((pa <= pb && pa <= pc) ? a
-                                                        : (pb <= pc)           ? b
-                                                                               : c);
-                                context->paeth[i] = v;
-                                s += (v < 128) ? v : 256 - v;
-                            }
-                            if (s < sum) {
-                                context->output = context->paeth;
-                                sum = s;
-                            }
+                        /* 4. Paeth (computed with Prior above) */
+                        if (sum > 0 && s_paeth < sum) {
+                            context->output = context->paeth;
+                            sum = s_paeth;
                         }
                     }
 
