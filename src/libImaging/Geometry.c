@@ -520,9 +520,24 @@ bilinear_filter32LA(void *out, Imaging im, double xin, double yin) {
 static int
 bilinear_filter32RGB(void *out, Imaging im, double xin, double yin) {
     int b;
+    UINT8 *in0, *in1;
     BILINEAR_HEAD(UINT8);
+    // Source rows and columns are the same for every band: look them up
+    // once per pixel instead of once per band. Per band, the arithmetic is
+    // exactly BILINEAR_BODY's.
+    (void)in;
+    in0 = (UINT8 *)im->image[YCLIP(y)];
+    in1 = (y + 1 >= 0 && y + 1 < ysize) ? (UINT8 *)im->image[y + 1] : NULL;
+    x0 = XCLIP(x + 0) * 4;
+    x1 = XCLIP(x + 1) * 4;
     for (b = 0; b < im->bands; b++) {
-        BILINEAR_BODY(UINT8, im->image, 4, b);
+        BILINEAR(v1, in0[x0 + b], in0[x1 + b], dx);
+        if (in1) {
+            BILINEAR(v2, in1[x0 + b], in1[x1 + b], dx);
+        } else {
+            v2 = v1;
+        }
+        BILINEAR(v1, v1, v2, dy);
         ((UINT8 *)out)[b] = (UINT8)v1;
     }
     return 1;
@@ -655,9 +670,38 @@ bicubic_filter32LA(void *out, Imaging im, double xin, double yin) {
 static int
 bicubic_filter32RGB(void *out, Imaging im, double xin, double yin) {
     int b;
+    UINT8 *in0, *in1, *in2, *in3;
     BICUBIC_HEAD(UINT8);
+    // Source rows and columns are the same for every band: look them up
+    // once per pixel instead of once per band. Per band, the arithmetic is
+    // exactly BICUBIC_BODY's (a missing row repeats the previous row's value).
+    (void)in;
+    in0 = (UINT8 *)im->image[YCLIP(y)];
+    in1 = (y + 1 >= 0 && y + 1 < ysize) ? (UINT8 *)im->image[y + 1] : NULL;
+    in2 = (y + 2 >= 0 && y + 2 < ysize) ? (UINT8 *)im->image[y + 2] : NULL;
+    in3 = (y + 3 >= 0 && y + 3 < ysize) ? (UINT8 *)im->image[y + 3] : NULL;
+    x0 = XCLIP(x + 0) * 4;
+    x1 = XCLIP(x + 1) * 4;
+    x2 = XCLIP(x + 2) * 4;
+    x3 = XCLIP(x + 3) * 4;
     for (b = 0; b < im->bands; b++) {
-        BICUBIC_BODY(UINT8, im->image, 4, b);
+        BICUBIC(v1, in0[x0 + b], in0[x1 + b], in0[x2 + b], in0[x3 + b], dx);
+        if (in1) {
+            BICUBIC(v2, in1[x0 + b], in1[x1 + b], in1[x2 + b], in1[x3 + b], dx);
+        } else {
+            v2 = v1;
+        }
+        if (in2) {
+            BICUBIC(v3, in2[x0 + b], in2[x1 + b], in2[x2 + b], in2[x3 + b], dx);
+        } else {
+            v3 = v2;
+        }
+        if (in3) {
+            BICUBIC(v4, in3[x0 + b], in3[x1 + b], in3[x2 + b], in3[x3 + b], dx);
+        } else {
+            v4 = v3;
+        }
+        BICUBIC(v1, v1, v2, v3, v4, dy);
         if (v1 <= 0.0) {
             ((UINT8 *)out)[b] = 0;
         } else if (v1 >= 255.0) {
