@@ -501,6 +501,207 @@ ImagingFilter5x5(Imaging imOut, Imaging im, const float *kernel, float offset) {
     memcpy(imOut->image[y + 1], im->image[y + 1], im->linesize);
 }
 
+/*
+ * Fast path for 8-bit images (L, 1, LA, RGB, RGBA, RGBX, CMYK, ...).
+ *
+ * ImagingFilter3x3/5x5 convert every source byte to float once per kernel
+ * tap, i.e. 9 or 25 times. Here each source row is converted once into a
+ * small ring of float rows, and the kernel runs on those. Every output
+ * value is computed with exactly the same products, in the same summation
+ * order, with the same rounding and clipping as in ImagingFilter3x3/5x5, so
+ * the result is bit-identical; only the repeated conversions are gone. The
+ * multi-band loop runs over the four byte lanes of a pixel so compilers can
+ * vectorize it. Unused lanes are loaded as 0.0 and never written.
+ *
+ * Returns 0 (and leaves imOut untouched) if the row buffer cannot be
+ * allocated; the caller then uses the byte-wise implementation.
+ */
+static void
+filter_load_row(float *restrict dst, const UINT8 *restrict src, int xsize, int bands) {
+    int x;
+    if (bands == 1) {
+        for (x = 0; x < xsize; x++) {
+            dst[x] = (float)src[x];
+        }
+    } else if (bands == 2) {
+        for (x = 0; x < xsize; x++) {
+            dst[x * 4 + 0] = (float)src[x * 4 + 0];
+            dst[x * 4 + 1] = 0.0f;
+            dst[x * 4 + 2] = 0.0f;
+            dst[x * 4 + 3] = (float)src[x * 4 + 3];
+        }
+    } else if (bands == 3) {
+        for (x = 0; x < xsize; x++) {
+            dst[x * 4 + 0] = (float)src[x * 4 + 0];
+            dst[x * 4 + 1] = (float)src[x * 4 + 1];
+            dst[x * 4 + 2] = (float)src[x * 4 + 2];
+            dst[x * 4 + 3] = 0.0f;
+        }
+    } else {
+        for (x = 0; x < xsize * 4; x++) {
+            dst[x] = (float)src[x];
+        }
+    }
+}
+
+static inline UINT32
+filter_pack(const float ss[4], int bands) {
+    if (bands == 2) {
+        return MAKE_UINT32(clip8(ss[0]), 0, 0, clip8(ss[3]));
+    }
+    if (bands == 3) {
+        return MAKE_UINT32(clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), 0);
+    }
+    return MAKE_UINT32(clip8(ss[0]), clip8(ss[1]), clip8(ss[2]), clip8(ss[3]));
+}
+
+/* ss[c] = offset + rowsums, for the lanes a band count uses (c is the lane
+   index visible to EXPR). Written out per lane so no unused lane is
+   computed and every lane is plain scalar code, as in the 3x3/5x5 loops. */
+#define FILTER_LANE(ss, c, EXPR) \
+    {                            \
+        float s = offset;        \
+        s += EXPR;               \
+        ss[c] = s;               \
+    }
+#define FILTER_LANES(ss, c, EXPR)         \
+    {                                     \
+        if (bands == 2) {                 \
+            c = 0;                        \
+            FILTER_LANE(ss, c, EXPR);     \
+            c = 3;                        \
+            FILTER_LANE(ss, c, EXPR);     \
+        } else {                          \
+            c = 0;                        \
+            FILTER_LANE(ss, c, EXPR);     \
+            c = 1;                        \
+            FILTER_LANE(ss, c, EXPR);     \
+            c = 2;                        \
+            FILTER_LANE(ss, c, EXPR);     \
+            if (bands == 4) {             \
+                c = 3;                    \
+                FILTER_LANE(ss, c, EXPR); \
+            }                             \
+        }                                 \
+    }
+
+static int
+ImagingFilter8bit(
+    Imaging imOut, Imaging im, const float *kernel, float offset, int ksize
+) {
+    int x, y, c;
+    int xsize = im->xsize, ysize = im->ysize;
+    int bands = im->bands;
+    int half = ksize / 2;
+    int rowlen = bands == 1 ? xsize : xsize * 4;
+    float *rows[5];
+    float *buf;
+    float k[25];
+
+    assert(im->image != imOut->image);
+    assert(ksize == 3 || ksize == 5);
+
+    buf = malloc(sizeof(float) * (size_t)rowlen * ksize);
+    if (!buf) {
+        return 0;
+    }
+    for (y = 0; y < ksize; y++) {
+        rows[y] = buf + (size_t)y * rowlen;
+    }
+    memcpy(k, kernel, sizeof(float) * ksize * ksize);
+
+    // Add one time for rounding
+    offset += 0.5;
+
+    for (y = 0; y < half; y++) {
+        memcpy(imOut->image[y], im->image[y], im->linesize);
+    }
+    for (y = 0; y < ksize - 1; y++) {
+        filter_load_row(rows[y % ksize], (UINT8 *)im->image[y], xsize, bands);
+    }
+    for (y = half; y < ysize - half; y++) {
+        UINT8 *restrict in0 = (UINT8 *)im->image[y];
+        UINT8 *restrict out = (UINT8 *)imOut->image[y];
+        filter_load_row(
+            rows[(y + half) % ksize], (UINT8 *)im->image[y + half], xsize, bands
+        );
+        if (ksize == 3) {
+            const float *restrict r_1 = rows[(y - 1) % 3];
+            const float *restrict r0 = rows[y % 3];
+            const float *restrict r1 = rows[(y + 1) % 3];
+            if (bands == 1) {
+                out[0] = in0[0];
+                for (x = 1; x < xsize - 1; x++) {
+                    float ss = offset;
+                    ss += KERNEL1x3(r1, x, &k[0], 1);
+                    ss += KERNEL1x3(r0, x, &k[3], 1);
+                    ss += KERNEL1x3(r_1, x, &k[6], 1);
+                    out[x] = clip8(ss);
+                }
+                out[x] = in0[x];
+            } else {
+                memcpy(out, in0, sizeof(UINT32));
+                for (x = 1; x < xsize - 1; x++) {
+                    float ss[4];
+                    UINT32 v;
+                    FILTER_LANES(ss, c, KERNEL1x3(r1, x * 4 + c, &k[0], 4);
+                                 s += KERNEL1x3(r0, x * 4 + c, &k[3], 4);
+                                 s += KERNEL1x3(r_1, x * 4 + c, &k[6], 4));
+                    v = filter_pack(ss, bands);
+                    memcpy(out + x * sizeof(v), &v, sizeof(v));
+                }
+                memcpy(
+                    out + x * sizeof(UINT32), in0 + x * sizeof(UINT32), sizeof(UINT32)
+                );
+            }
+        } else {
+            const float *restrict r_2 = rows[(y - 2) % 5];
+            const float *restrict r_1 = rows[(y - 1) % 5];
+            const float *restrict r0 = rows[y % 5];
+            const float *restrict r1 = rows[(y + 1) % 5];
+            const float *restrict r2 = rows[(y + 2) % 5];
+            if (bands == 1) {
+                out[0] = in0[0];
+                out[1] = in0[1];
+                for (x = 2; x < xsize - 2; x++) {
+                    float ss = offset;
+                    ss += KERNEL1x5(r2, x, &k[0], 1);
+                    ss += KERNEL1x5(r1, x, &k[5], 1);
+                    ss += KERNEL1x5(r0, x, &k[10], 1);
+                    ss += KERNEL1x5(r_1, x, &k[15], 1);
+                    ss += KERNEL1x5(r_2, x, &k[20], 1);
+                    out[x] = clip8(ss);
+                }
+                out[x + 0] = in0[x + 0];
+                out[x + 1] = in0[x + 1];
+            } else {
+                memcpy(out, in0, sizeof(UINT32) * 2);
+                for (x = 2; x < xsize - 2; x++) {
+                    float ss[4];
+                    UINT32 v;
+                    FILTER_LANES(ss, c, KERNEL1x5(r2, x * 4 + c, &k[0], 4);
+                                 s += KERNEL1x5(r1, x * 4 + c, &k[5], 4);
+                                 s += KERNEL1x5(r0, x * 4 + c, &k[10], 4);
+                                 s += KERNEL1x5(r_1, x * 4 + c, &k[15], 4);
+                                 s += KERNEL1x5(r_2, x * 4 + c, &k[20], 4));
+                    v = filter_pack(ss, bands);
+                    memcpy(out + x * sizeof(v), &v, sizeof(v));
+                }
+                memcpy(
+                    out + x * sizeof(UINT32),
+                    in0 + x * sizeof(UINT32),
+                    sizeof(UINT32) * 2
+                );
+            }
+        }
+    }
+    for (; y < ysize; y++) {
+        memcpy(imOut->image[y], im->image[y], im->linesize);
+    }
+    free(buf);
+    return 1;
+}
+
 Imaging
 ImagingFilter(Imaging im, int xsize, int ysize, const FLOAT32 *kernel, FLOAT32 offset) {
     Imaging imOut;
@@ -526,7 +727,10 @@ ImagingFilter(Imaging im, int xsize, int ysize, const FLOAT32 *kernel, FLOAT32 o
     ImagingSectionEnter(&cookie);
     MUTEX_LOCK(&im->mutex);
 
-    if (xsize == 3) {
+    if (im->type == IMAGING_TYPE_UINT8 &&
+        ImagingFilter8bit(imOut, im, kernel, offset, xsize)) {
+        /* done: 8-bit fast path */
+    } else if (xsize == 3) {
         /* 3x3 kernel. */
         ImagingFilter3x3(imOut, im, kernel, offset);
     } else {
