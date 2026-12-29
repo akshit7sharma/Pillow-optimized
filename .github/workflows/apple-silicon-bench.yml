@@ -1,0 +1,47 @@
+# Temporary: times the four pr/ branches against Pillow main on an Apple
+# Silicon runner. Lives only on this branch; delete the branch when done.
+name: Apple Silicon benchmark
+on:
+  push:
+    branches: ["bench/apple-silicon"]
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: macos-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Machine
+        run: |
+          uname -m
+          sysctl -n machdep.cpu.brand_string
+          sysctl -n hw.ncpu
+          cc --version
+      - name: Build main and the four branches
+        run: |
+          brew install jpeg-turbo || true
+          git clone -q --filter=blob:none https://github.com/${{ github.repository }} src
+          git -C src fetch -q origin 'refs/heads/pr/*:refs/remotes/origin/pr/*'
+          mkdir -p trees venvs
+          git -C src worktree add -q ../trees/main origin/pr/hsv-no-fmod~1
+          for b in hsv-no-fmod filter-float-rows png-filter-two-pass transform-rgb-hoist; do
+            git -C src worktree add -q ../trees/$b origin/pr/$b
+          done
+          for b in main hsv-no-fmod filter-float-rows png-filter-two-pass transform-rgb-hoist; do
+            echo "== $b $(git -C trees/$b rev-parse --short HEAD)"
+            python -m venv venvs/$b
+            venvs/$b/bin/python -m pip install -q ./trees/$b
+            venvs/$b/bin/python -c "import PIL; print(PIL.__version__, PIL.__file__)"
+          done
+      - name: Benchmark (15 interleaved rounds)
+        run: python bench/compare.py main,hsv-no-fmod,filter-float-rows,png-filter-two-pass,transform-rgb-hoist 15 trees/main/Tests/images/hopper.ppm
+      - uses: actions/upload-artifact@v4
+        with:
+          name: apple-silicon-results
+          path: results.json
